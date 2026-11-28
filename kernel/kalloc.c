@@ -23,10 +23,18 @@ struct {
   struct run *freelist;
 } kmem;
 
+#define KREFINDEX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE)
+
+struct {
+  struct spinlock lock;
+  int count[(PHYSTOP - KERNBASE) / PGSIZE];
+} kref;
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&kref.lock, "kref");
   freerange(end, (void *)PHYSTOP);
 }
 
@@ -35,8 +43,13 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char *)PGROUNDUP((uint64)pa_start);
-  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE)
+  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) {
+    // Give kfree() one initial reference to drop during boot.
+    acquire(&kref.lock);
+    kref.count[KREFINDEX(p)] = 1;
+    release(&kref.lock);
     kfree(p);
+  }
 }
 
 // Free the page of physical memory pointed at by pa,
@@ -50,6 +63,15 @@ kfree(void *pa)
 
   if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&kref.lock);
+  if (kref.count[KREFINDEX(pa)] < 1)
+    panic("kfree: reference count");
+  if (--kref.count[KREFINDEX(pa)] > 0) {
+    release(&kref.lock);
+    return; // another mapping still owns the page
+  }
+  release(&kref.lock);
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +98,40 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if (r)
+  if (r) {
+    acquire(&kref.lock);
+    kref.count[KREFINDEX(r)] = 1;
+    release(&kref.lock);
     memset((char *)r, 5, PGSIZE); // fill with junk
+  }
   return (void *)r;
+}
+
+// Add a reference when an allocated page gains another mapping.
+void
+krefinc(void *pa)
+{
+  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
+    panic("krefinc");
+
+  acquire(&kref.lock);
+  if (kref.count[KREFINDEX(pa)] < 1)
+    panic("krefinc: reference count");
+  kref.count[KREFINDEX(pa)]++;
+  release(&kref.lock);
+}
+
+// The caller must already hold a reference to this page.
+int
+krefget(void *pa)
+{
+  int count;
+
+  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
+    panic("krefget");
+
+  acquire(&kref.lock);
+  count = kref.count[KREFINDEX(pa)];
+  release(&kref.lock);
+  return count;
 }
