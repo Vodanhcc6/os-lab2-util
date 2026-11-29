@@ -335,6 +335,38 @@ uvmclear(pagetable_t pagetable, uint64 va)
   *pte &= ~PTE_U;
 }
 
+// Make a COW user page writable; return its page-aligned PA or 0.
+static uint64
+cowfault(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa;
+  uint flags;
+  char *mem;
+
+  if (va >= MAXVA)
+    return 0;
+  pte = walk(pagetable, PGROUNDDOWN(va), 0);
+  if (pte == 0 || (*pte & (PTE_V | PTE_U | PTE_COW)) !=
+                    (PTE_V | PTE_U | PTE_COW))
+    return 0;
+
+  pa = PTE2PA(*pte);
+  flags = (PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW;
+  if (krefget((void *)pa) == 1) {
+    // The last owner can reuse the page without allocating or copying.
+    *pte = PA2PTE(pa) | flags;
+    return pa;
+  }
+
+  if ((mem = kalloc()) == 0)
+    return 0;
+  memmove(mem, (void *)pa, PGSIZE);
+  *pte = PA2PTE(mem) | flags;
+  kfree((void *)pa); // drop this mapping's reference to the shared page
+  return (uint64)mem;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
@@ -448,19 +480,20 @@ copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
   }
 }
 
-// allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
-// returns 0 if va is invalid or already mapped, or if
-// out of physical memory, and physical address if successful.
+// Resolve a COW write or allocate a page reserved by lazy sys_sbrk().
+// Return the physical page address on success, or 0 on an invalid
+// access, a protection fault, or an allocation failure.
 uint64
 vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
 {
   uint64 mem;
 
-  if (va >= psz)
+  if (va >= psz || va >= MAXVA)
     return 0;
   va = PGROUNDDOWN(va);
   if (ismapped(pagetable, va)) {
+    if (!read)
+      return cowfault(pagetable, va);
     return 0;
   }
   mem = (uint64)kalloc();
