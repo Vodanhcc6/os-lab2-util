@@ -1,0 +1,23 @@
+Question 1: Which registers contain arguments to functions? For example, which register holds 13 in main's call to printf?
+Các thanh ghi được dùng để truyền đối số là a0->a7, trong bài này thì cụ thể lời gọi hàm printf các thanh ghi được truyền lần lượt là a0 (%d %d\n), a1 (12), a2 (13)
+
+Question 2: Where is the call to function f in the assembly code for main? Where is the call to g?
+Do trình biên dịch đã inline cả g và f và f(8) vào main, tức là tính sẵn f(8) = 8 + 3 + 1 = 12 thành hằng số li a1, 12, nên không có lệnh gọi hàm f hay g trong main
+
+Question 3: At what address is the function printf located?
+Hàm printf ở 0000000000000746
+
+Question 4: What value is in the register ra just after the jalr to printf in main? 
+3c 
+
+Question 5: Run the following code. What is the output? The output depends on the fact that RISC-V is little-endian. If RISC-V were instead big-endian, what would you set i to in order to yield the same output? Would you need to change 57616 to a different value?
+Output là He110 World
+57616 đổi sang hệ 16 (%x) là e110 
+→ He110
+0x00646c72 được lưu theo thứ tự byte: 0x72 ('r'), 0x6c ('l'), 0x64 ('d'), 0x00 ('\0') 
+→ "rld" 
+→ World
+Nếu RISC-V là big-endian thì byte cao nhất nằm ở vị trí thấp nhất, tức là chuỗi ở trên sẽ bị đảo ngược lại hay cụ thể hơn là sẽ ở %s sẽ không có kí tự nào vì gặp \0 trước, nên để bộ nhớ vẫn giữ thứ tự thì cần đặt i = 0x726c6400. Không cần đổi 57616 vì đây là số nguyên, biểu diễn của nó vẫn là e110
+
+Question 6: In the following code, what is going to be printed after 'y='? (Note: the answer is not a specific value.) Why does this happen?
+Kết quả là giá trị rác vì tham số đầu tiên vào x là giá trị ở thanh ghi a1 (ở đây là 3), tiếp đến y nó sẽ lấy giá trị ở thanh ghi a2 nhưng vì thanh ghi a2 này không được gán giá trị nào nên sẽ giữ nguyên giá trị cũ từ trước đó
