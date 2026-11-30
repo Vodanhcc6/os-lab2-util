@@ -1,0 +1,291 @@
+diff --git a/Makefile b/Makefile
+index f84e7f3..60b8fce 100644
+--- a/Makefile
++++ b/Makefile
+@@ -221,7 +221,8 @@ endif
+ ifeq ($(LAB),traps)
+ UPROGS += \
+ 	$U/_call\
+-	$U/_bttest
++	$U/_bttest\
++	$U/_alarmtest
+ endif
+ 
+ ifeq ($(LAB),lazy)
+diff --git a/answers-traps.txt b/answers-traps.txt
+new file mode 100644
+index 0000000..03570de
+--- /dev/null
++++ b/answers-traps.txt
+@@ -0,0 +1,23 @@
++Question 1: Which registers contain arguments to functions? For example, which register holds 13 in main's call to printf?
++Các thanh ghi được dùng để truyền đối số là a0->a7, trong bài này thì cụ thể lời gọi hàm printf các thanh ghi được truyền lần lượt là a0 (%d %d\n), a1 (12), a2 (13)
++
++Question 2: Where is the call to function f in the assembly code for main? Where is the call to g?
++Do trình biên dịch đã inline cả g và f và f(8) vào main, tức là tính sẵn f(8) = 8 + 3 + 1 = 12 thành hằng số li a1, 12, nên không có lệnh gọi hàm f hay g trong main
++
++Question 3: At what address is the function printf located?
++Hàm printf ở 0000000000000746
++
++Question 4: What value is in the register ra just after the jalr to printf in main? 
++3c 
++
++Question 5: Run the following code. What is the output? The output depends on the fact that RISC-V is little-endian. If RISC-V were instead big-endian, what would you set i to in order to yield the same output? Would you need to change 57616 to a different value?
++Output là He110 World
++57616 đổi sang hệ 16 (%x) là e110 
++→ He110
++0x00646c72 được lưu theo thứ tự byte: 0x72 ('r'), 0x6c ('l'), 0x64 ('d'), 0x00 ('\0') 
++→ "rld" 
++→ World
++Nếu RISC-V là big-endian thì byte cao nhất nằm ở vị trí thấp nhất, tức là chuỗi ở trên sẽ bị đảo ngược lại hay cụ thể hơn là sẽ ở %s sẽ không có kí tự nào vì gặp \0 trước, nên để bộ nhớ vẫn giữ thứ tự thì cần đặt i = 0x726c6400. Không cần đổi 57616 vì đây là số nguyên, biểu diễn của nó vẫn là e110
++
++Question 6: In the following code, what is going to be printed after 'y='? (Note: the answer is not a specific value.) Why does this happen?
++Kết quả là giá trị rác vì tham số đầu tiên vào x là giá trị ở thanh ghi a1 (ở đây là 3), tiếp đến y nó sẽ lấy giá trị ở thanh ghi a2 nhưng vì thanh ghi a2 này không được gán giá trị nào nên sẽ giữ nguyên giá trị cũ từ trước đó
+\ No newline at end of file
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 0ae6896..789d740 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -77,6 +77,7 @@ int             pipewrite(struct pipe*, uint64, int);
+ int             printk(char*, ...) __attribute__ ((format (printf, 1, 2)));
+ void            panic(char*) __attribute__((noreturn));
+ void            printkinit(void);
++void            backtrace(void);
+ 
+ // proc.c
+ int             cpuid(void);
+diff --git a/kernel/printk.c b/kernel/printk.c
+index 9752597..f9cbe14 100644
+--- a/kernel/printk.c
++++ b/kernel/printk.c
+@@ -134,12 +134,28 @@ printk(char *fmt, ...)
+   return 0;
+ }
+ 
++void
++backtrace(void)
++{
++  uint64 fp = r_fp();
++  uint64 bottom = PGROUNDDOWN(fp);
++  uint64 top = PGROUNDUP(fp);
++
++  printk("backtrace:\n");
++  while (fp > bottom && fp < top) {
++    uint64 ra = *(uint64 *)(fp - 8);
++    printk("%p\n", (void *)ra);
++    fp = *(uint64 *)(fp - 16);
++  }
++} 
++
+ void
+ panic(char *s)
+ {
+   panicking = 1;
+   printk("panic: ");
+   printk("%s\n", s);
++  backtrace();
+   panicked = 1; // freeze uart output from other CPUs
+   for (;;)
+     ;
+diff --git a/kernel/proc.c b/kernel/proc.c
+index f4c1668..5bb9148 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -132,6 +132,17 @@ found:
+     return 0;
+   }
+ 
++  // Allocate an alarm trapframe page.
++  if ((p->alarm_trapframe = (struct trapframe *)kalloc()) == 0) {
++    freeproc(p);
++    release(&p->lock);
++    return 0;
++  }
++  p->alarm_interval = 0;
++  p->alarm_handler = 0;
++  p->alarm_ticks = 0;
++  p->alarm_goingoff = 0;
++
+   // An empty user page table.
+   p->pagetable = proc_pagetable(p);
+   if (p->pagetable == 0) {
+@@ -158,6 +169,13 @@ freeproc(struct proc *p)
+   if (p->trapframe)
+     kfree((void *)p->trapframe);
+   p->trapframe = 0;
++  if (p->alarm_trapframe)
++    kfree((void *)p->alarm_trapframe);
++  p->alarm_trapframe = 0;
++  p->alarm_interval = 0;
++  p->alarm_handler = 0;
++  p->alarm_ticks = 0;
++  p->alarm_goingoff = 0;
+   if (p->pagetable)
+     proc_freepagetable(p->pagetable, p->sz);
+   p->pagetable = 0;
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 5603697..b6dabeb 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -101,4 +101,10 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  int alarm_interval;          
++  uint64 alarm_handler;        
++  int alarm_ticks;             
++  int alarm_goingoff;          
++  struct trapframe *alarm_trapframe; 
+ };
+diff --git a/kernel/riscv.h b/kernel/riscv.h
+index 3e982ab..0e34568 100644
+--- a/kernel/riscv.h
++++ b/kernel/riscv.h
+@@ -359,6 +359,14 @@ r_ra()
+   return x;
+ }
+ 
++static inline uint64
++r_fp()
++{
++  uint64 x;
++  asm volatile("mv %0, s0" : "=r" (x));
++  return x;
++}
++
+ // flush the TLB.
+ static inline void
+ sfence_vma()
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 1800f20..2dd0736 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -103,6 +103,8 @@ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
++extern uint64 sys_sigalarm(void);
++extern uint64 sys_sigreturn(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +132,8 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
++  [SYS_sigalarm]  = sys_sigalarm,
++  [SYS_sigreturn] = sys_sigreturn,
+   // clang-format on
+ };
+ 
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 5a4a39f..87d60c3 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,5 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_sigalarm  23
++#define SYS_sigreturn 24
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index cd25557..195b04f 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -86,6 +86,9 @@ sys_pause(void)
+     acquire(&tickslock);
+   }
+   release(&tickslock);
++
++  backtrace();
++
+   return 0;
+ }
+ 
+@@ -110,3 +113,28 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++
++uint64
++sys_sigalarm(void)
++{
++  int interval;
++  uint64 handler;
++  argint(0, &interval);
++  argaddr(1, &handler);
++
++  struct proc *p = myproc();
++  p->alarm_interval = interval;
++  p->alarm_handler = handler;
++  p->alarm_ticks = 0;
++  return 0;
++}
++
++uint64
++sys_sigreturn(void)
++{
++  struct proc *p = myproc();
++  *(p->trapframe) = *(p->alarm_trapframe);
++  p->alarm_goingoff = 0;
++  return p->trapframe->a0;
++}
+\ No newline at end of file
+diff --git a/kernel/trap.c b/kernel/trap.c
+index 00e99bc..25c9c36 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -82,8 +82,18 @@ usertrap(void)
+     kexit(-1);
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if (which_dev == 2)
++  if (which_dev == 2) {
++    if (p->alarm_interval > 0 && !p->alarm_goingoff) {
++      p->alarm_ticks++;
++      if (p->alarm_ticks == p->alarm_interval) {
++        p->alarm_ticks = 0;
++        p->alarm_goingoff = 1;
++        *(p->alarm_trapframe) = *(p->trapframe);
++        p->trapframe->epc = p->alarm_handler;
++      }
++    }
+     yield();
++  }
+ 
+   prepare_return();
+ 
+diff --git a/time.txt b/time.txt
+new file mode 100644
+index 0000000..19c7bdb
+--- /dev/null
++++ b/time.txt
+@@ -0,0 +1 @@
++16
+\ No newline at end of file
+diff --git a/user/user.h b/user/user.h
+index 29aad59..a38f420 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -48,3 +48,7 @@ void printf(const char *, ...) __attribute__((format(printf, 1, 2)));
+ // umalloc.c
+ void *malloc(uint);
+ void free(void *);
++
++
++int sigalarm(int ticks, void (*handler)());
++int sigreturn(void);
+\ No newline at end of file
+diff --git a/user/usys.pl b/user/usys.pl
+index 4d054e8..9fe5117 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -43,3 +43,5 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("sigalarm");
++entry("sigreturn");
+\ No newline at end of file
