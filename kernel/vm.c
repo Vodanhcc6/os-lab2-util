@@ -389,9 +389,15 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
     }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if ((*pte & PTE_W) == 0)
+    if (pte == 0 || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
       return -1;
+    // Kernel writes bypass user PTE permissions, so break COW explicitly.
+    if (*pte & PTE_COW) {
+      if ((pa0 = cowfault(pagetable, va0)) == 0)
+        return -1;
+    } else if ((*pte & PTE_W) == 0) {
+      return -1; // forbid writes to genuinely read-only user text
+    }
 
     n = PGSIZE - (dstva - va0);
     if (n > len)
