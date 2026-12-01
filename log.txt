@@ -14,7 +14,7 @@ index f84e7f3..60b8fce 100644
  ifeq ($(LAB),lazy)
 diff --git a/answers-traps.txt b/answers-traps.txt
 new file mode 100644
-index 0000000..03570de
+index 0000000..0351f88
 --- /dev/null
 +++ b/answers-traps.txt
 @@ -0,0 +1,23 @@
@@ -25,7 +25,7 @@ index 0000000..03570de
 +Do trình biên dịch đã inline cả g và f và f(8) vào main, tức là tính sẵn f(8) = 8 + 3 + 1 = 12 thành hằng số li a1, 12, nên không có lệnh gọi hàm f hay g trong main
 +
 +Question 3: At what address is the function printf located?
-+Hàm printf ở 0000000000000746
++Hàm printf ở 0000000000000756
 +
 +Question 4: What value is in the register ra just after the jalr to printf in main? 
 +3c 
