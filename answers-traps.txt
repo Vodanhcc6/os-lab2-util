@@ -5,7 +5,7 @@ Question 2: Where is the call to function f in the assembly code for main? Where
 Do trình biên dịch đã inline cả g và f và f(8) vào main, tức là tính sẵn f(8) = 8 + 3 + 1 = 12 thành hằng số li a1, 12, nên không có lệnh gọi hàm f hay g trong main
 
 Question 3: At what address is the function printf located?
-Hàm printf ở 0000000000000746
+Hàm printf ở 0000000000000756
 
 Question 4: What value is in the register ra just after the jalr to printf in main? 
 3c 
