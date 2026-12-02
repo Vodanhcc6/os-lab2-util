@@ -102,9 +102,9 @@ struct proc {
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 
-  int alarm_interval;          
-  uint64 alarm_handler;        
-  int alarm_ticks;             
-  int alarm_goingoff;          
-  struct trapframe *alarm_trapframe; 
+  int alarm_interval;                // Alarm period in ticks (0 if disabled)
+  uint64 alarm_handler;              // User alarm handler address
+  int alarm_ticks;                   // Ticks since last alarm
+  int alarm_goingoff;                // Non-zero while in handler
+  struct trapframe *alarm_trapframe; // Saved trapframe during alarm
 };

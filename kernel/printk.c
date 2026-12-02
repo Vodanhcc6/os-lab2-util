@@ -134,6 +134,7 @@ printk(char *fmt, ...)
   return 0;
 }
 
+// walk frame pointers within the current kernel stack page.
 void
 backtrace(void)
 {
@@ -143,11 +144,11 @@ backtrace(void)
 
   printk("backtrace:\n");
   while (fp > bottom && fp < top) {
-    uint64 ra = *(uint64 *)(fp - 8);
+    uint64 ra = *(uint64 *)(fp - 8); // saved return address
     printk("%p\n", (void *)ra);
-    fp = *(uint64 *)(fp - 16);
+    fp = *(uint64 *)(fp - 16);       // caller frame pointer
   }
-} 
+}
 
 void
 panic(char *s)

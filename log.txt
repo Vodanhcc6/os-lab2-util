@@ -55,13 +55,14 @@ index 0ae6896..789d740 100644
  // proc.c
  int             cpuid(void);
 diff --git a/kernel/printk.c b/kernel/printk.c
-index 9752597..f9cbe14 100644
+index 9752597..f8d02d2 100644
 --- a/kernel/printk.c
 +++ b/kernel/printk.c
-@@ -134,12 +134,28 @@ printk(char *fmt, ...)
+@@ -134,12 +134,29 @@ printk(char *fmt, ...)
    return 0;
  }
  
++// walk frame pointers within the current kernel stack page.
 +void
 +backtrace(void)
 +{
@@ -71,11 +72,11 @@ index 9752597..f9cbe14 100644
 +
 +  printk("backtrace:\n");
 +  while (fp > bottom && fp < top) {
-+    uint64 ra = *(uint64 *)(fp - 8);
++    uint64 ra = *(uint64 *)(fp - 8); // saved return address
 +    printk("%p\n", (void *)ra);
-+    fp = *(uint64 *)(fp - 16);
++    fp = *(uint64 *)(fp - 16);       // caller frame pointer
 +  }
-+} 
++}
 +
  void
  panic(char *s)
@@ -124,7 +125,7 @@ index f4c1668..5bb9148 100644
      proc_freepagetable(p->pagetable, p->sz);
    p->pagetable = 0;
 diff --git a/kernel/proc.h b/kernel/proc.h
-index 5603697..b6dabeb 100644
+index 5603697..d945a37 100644
 --- a/kernel/proc.h
 +++ b/kernel/proc.h
 @@ -101,4 +101,10 @@ struct proc {
@@ -132,11 +133,11 @@ index 5603697..b6dabeb 100644
    struct inode *cwd;           // Current directory
    char name[16];               // Process name (debugging)
 +
-+  int alarm_interval;          
-+  uint64 alarm_handler;        
-+  int alarm_ticks;             
-+  int alarm_goingoff;          
-+  struct trapframe *alarm_trapframe; 
++  int alarm_interval;                // Alarm period in ticks (0 if disabled)
++  uint64 alarm_handler;              // User alarm handler address
++  int alarm_ticks;                   // Ticks since last alarm
++  int alarm_goingoff;                // Non-zero while in handler
++  struct trapframe *alarm_trapframe; // Saved trapframe during alarm
  };
 diff --git a/kernel/riscv.h b/kernel/riscv.h
 index 3e982ab..0e34568 100644
@@ -190,7 +191,7 @@ index 5a4a39f..87d60c3 100644
 +#define SYS_sigalarm  23
 +#define SYS_sigreturn 24
 diff --git a/kernel/sysproc.c b/kernel/sysproc.c
-index cd25557..195b04f 100644
+index cd25557..16d6a30 100644
 --- a/kernel/sysproc.c
 +++ b/kernel/sysproc.c
 @@ -86,6 +86,9 @@ sys_pause(void)
@@ -220,7 +221,7 @@ index cd25557..195b04f 100644
 +  struct proc *p = myproc();
 +  p->alarm_interval = interval;
 +  p->alarm_handler = handler;
-+  p->alarm_ticks = 0;
++  p->alarm_ticks = 0; // reset tick counter
 +  return 0;
 +}
 +
@@ -228,13 +229,13 @@ index cd25557..195b04f 100644
 +sys_sigreturn(void)
 +{
 +  struct proc *p = myproc();
-+  *(p->trapframe) = *(p->alarm_trapframe);
++  *(p->trapframe) = *(p->alarm_trapframe); // restore interrupted state
 +  p->alarm_goingoff = 0;
-+  return p->trapframe->a0;
++  return p->trapframe->a0; // preserve saved a0
 +}
 \ No newline at end of file
 diff --git a/kernel/trap.c b/kernel/trap.c
-index 00e99bc..25c9c36 100644
+index 00e99bc..96c4a1e 100644
 --- a/kernel/trap.c
 +++ b/kernel/trap.c
 @@ -82,8 +82,18 @@ usertrap(void)
@@ -246,10 +247,10 @@ index 00e99bc..25c9c36 100644
 +    if (p->alarm_interval > 0 && !p->alarm_goingoff) {
 +      p->alarm_ticks++;
 +      if (p->alarm_ticks == p->alarm_interval) {
-+        p->alarm_ticks = 0;
-+        p->alarm_goingoff = 1;
-+        *(p->alarm_trapframe) = *(p->trapframe);
-+        p->trapframe->epc = p->alarm_handler;
++        p->alarm_ticks = 0;                      // re-arm counter
++        p->alarm_goingoff = 1;                   // prevent re-entrant calls
++        *(p->alarm_trapframe) = *(p->trapframe); // save user registers
++        p->trapframe->epc = p->alarm_handler;    // jump to handler on return
 +      }
 +    }
      yield();

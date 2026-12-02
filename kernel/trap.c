@@ -86,10 +86,10 @@ usertrap(void)
     if (p->alarm_interval > 0 && !p->alarm_goingoff) {
       p->alarm_ticks++;
       if (p->alarm_ticks == p->alarm_interval) {
-        p->alarm_ticks = 0;
-        p->alarm_goingoff = 1;
-        *(p->alarm_trapframe) = *(p->trapframe);
-        p->trapframe->epc = p->alarm_handler;
+        p->alarm_ticks = 0;                      // re-arm counter
+        p->alarm_goingoff = 1;                   // prevent re-entrant calls
+        *(p->alarm_trapframe) = *(p->trapframe); // save user registers
+        p->trapframe->epc = p->alarm_handler;    // jump to handler on return
       }
     }
     yield();
