@@ -110,7 +110,53 @@ static int rx_idx;
 void
 tulip_init(volatile uint64 *csrs)
 {
-  // Your code here.
+  regs = (volatile uint32 *)csrs;
+
+  initlock(&tx_lock, "tulip_tx");
+  initlock(&rx_lock, "tulip_rx");
+  tx_idx = 0;
+  rx_idx = 0;
+
+  // Clear both descriptor rings before programming hardware base registers.
+  memset(tx_ring, 0, sizeof(tx_ring));
+  memset(rx_ring, 0, sizeof(rx_ring));
+  memset(tx_bufs, 0, sizeof(tx_bufs));
+  memset(rx_bufs, 0, sizeof(rx_bufs));
+
+  // Mark end of the TX ring (TER). All TX descriptors start with OWN = 0
+  // (owned by CPU) until tulip_xmit() fills and hands them to the NIC.
+  tx_ring[TX_RING_SIZE - 1].control = TDES1_TER;
+
+  // Populate the RX ring with fresh page buffers and hand ownership (OWN = 1)
+  // to the NIC so it is ready to receive as soon as CSR6 starts the receiver.
+  for (int i = 0; i < RX_RING_SIZE; i++) {
+    char *buf = kalloc();
+    if (buf == 0)
+      panic("tulip_init: kalloc");
+
+    rx_bufs[i] = buf;
+    rx_ring[i].buf_addr1 = (uint32)(uint64)buf;
+    rx_ring[i].buf_addr2 = 0;
+    rx_ring[i].control = (uint32)(RX_BUF_SIZE & RDES1_RBS1_MASK) |
+                         ((i == RX_RING_SIZE - 1) ? RDES1_RER : 0);
+    rx_ring[i].status = RDES0_OWN;
+  }
+
+  // Ensure descriptor ring contents are visible in RAM before exposing their
+  // physical base addresses to the NIC via CSR3 and CSR4.
+  __sync_synchronize();
+
+  // Program RX (CSR3) and TX (CSR4) descriptor ring base addresses.
+  regs[CSR_IDX(CSR3)] = (uint32)(uint64)rx_ring;
+  regs[CSR_IDX(CSR4)] = (uint32)(uint64)tx_ring;
+
+  // Enable normal interrupts: receive (RIE) and transmit (TIE) under NIE.
+  regs[CSR_IDX(CSR7)] = CSR7_NIE | CSR7_RIE | CSR7_TIE;
+
+  // Start transmit (ST) and receive (SR) engines in promiscuous mode (PR),
+  // with DEC 21143 reserved must-be-1 bit 25 (MB1) set.
+  regs[CSR_IDX(CSR6)] = CSR6_MB1 | CSR6_ST | CSR6_SR | CSR6_PR;
+  __sync_synchronize();
 }
 
 
