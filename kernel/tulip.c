@@ -161,12 +161,65 @@ tulip_init(volatile uint64 *csrs)
 
 
 //
-// buf contains an ethernet frame.
-// tulip_xmit() should ask the tulip NIC to transmit the packet.
-// the tulip driver should kfree(buf) when it's done.
+// buf contains an ethernet frame of length len bytes.
+// Enqueues the frame onto the TX descriptor ring and returns 0 immediately
+// without blocking. Returns -1 if the TX ring is full or len is invalid.
+// Note: always takes ownership of buf and calls kfree(buf) when done (or
+// immediately on error/drop) because starter net.c callers ignore the return
+// value and do not free buf themselves.
 //
-void
+int
 tulip_xmit(char *buf, int len)
 {
-  // Your code here.
+  if (len <= 0 || len > (int)TDES1_TBS1_MASK) {
+    kfree(buf);
+    return -1;
+  }
+
+  acquire(&tx_lock);
+
+  struct tulip_desc *desc = &tx_ring[tx_idx];
+  if (desc->status & TDES0_OWN) {
+    // Ring is full: the NIC has not finished transmitting this slot yet.
+    // Never sleep/block here because tulip_xmit() may be called from interrupt
+    // context (e.g., tulip_intr() -> net_rx() -> arp_rx() -> tulip_xmit()).
+    release(&tx_lock);
+    kfree(buf);
+    return -1;
+  }
+
+  // Detach any completed prior buffer in this slot so it can be freed safely
+  // after releasing tx_lock.
+  char *old_buf = tx_bufs[tx_idx];
+  tx_bufs[tx_idx] = buf;
+
+  // Populate descriptor address and control fields while CPU still owns it.
+  // TDES1_IC requests a transmit interrupt on completion so tulip_intr() can
+  // also reclaim the final transmitted buffers even when no more packets follow.
+  desc->buf_addr1 = (uint32)(uint64)buf;
+  desc->buf_addr2 = 0;
+
+  uint32 ctrl = ((uint32)len & TDES1_TBS1_MASK) |
+                TDES1_FS | TDES1_LS | TDES1_IC;
+  if (tx_idx == TX_RING_SIZE - 1)
+    ctrl |= TDES1_TER;
+  desc->control = ctrl;
+
+  // Ensure packet bytes, buf_addr1, and control are visible in RAM before
+  // handing descriptor ownership to the NIC via TDES0_OWN.
+  __sync_synchronize();
+  desc->status = TDES0_OWN;
+
+  tx_idx = (tx_idx + 1) % TX_RING_SIZE;
+
+  // Ensure OWN is published before ringing the Transmit Poll Demand doorbell.
+  __sync_synchronize();
+  regs[CSR_IDX(CSR1)] = 1;
+
+  release(&tx_lock);
+
+  if (old_buf != 0)
+    kfree(old_buf);
+
+  return 0;
 }

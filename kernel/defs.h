@@ -236,7 +236,7 @@ void            pci_init();
 
 // tulip.c
 void            tulip_init(volatile uint64 *);
-void            tulip_xmit(char *, int);
+int             tulip_xmit(char *, int);
 
 // net.c
 void            netinit(void);
