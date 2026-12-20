@@ -223,3 +223,42 @@ tulip_xmit(char *buf, int len)
 
   return 0;
 }
+
+//
+// Reclaim all completed TX buffers (OWN == 0 with a saved buffer pointer).
+// Called from tulip_intr() so even the final transmitted packets are freed
+// promptly instead of remaining pinned until the TX ring wraps around.
+//
+static void
+tulip_reclaim_tx(void)
+{
+  char *to_free[TX_RING_SIZE];
+  int nfree = 0;
+
+  acquire(&tx_lock);
+  for (int i = 0; i < TX_RING_SIZE; i++) {
+    if (tx_bufs[i] != 0 && (tx_ring[i].status & TDES0_OWN) == 0) {
+      to_free[nfree++] = tx_bufs[i];
+      tx_bufs[i] = 0;
+    }
+  }
+  release(&tx_lock);
+
+  for (int i = 0; i < nfree; i++)
+    kfree(to_free[i]);
+}
+
+//
+// Interrupt handler for Tulip IRQ 33, called from devintr() in kernel/trap.c.
+//
+void
+tulip_intr(void)
+{
+  // Read and acknowledge all currently set status bits FIRST (write-1-to-clear)
+  // so that new interrupts raised while we drain the rings are not lost.
+  uint32 status = regs[CSR_IDX(CSR5)];
+  regs[CSR_IDX(CSR5)] = status;
+
+  // Reclaim any completed TX descriptors (handles final packets cleanly).
+  tulip_reclaim_tx();
+}
