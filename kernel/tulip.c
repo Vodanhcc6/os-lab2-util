@@ -261,4 +261,62 @@ tulip_intr(void)
 
   // Reclaim any completed TX descriptors (handles final packets cleanly).
   tulip_reclaim_tx();
+
+  // Drain all received frames owned by the CPU (OWN == 0).
+  // Neither tx_lock nor rx_lock is held while calling net_rx(), because
+  // net_rx() -> arp_rx() calls tulip_xmit() (which acquires tx_lock).
+  acquire(&rx_lock);
+  while ((rx_ring[rx_idx].status & RDES0_OWN) == 0) {
+    // Ensure NIC DMA writes to the buffer and RDES0 length are visible before
+    // reading them.
+    __sync_synchronize();
+
+    struct tulip_desc *desc = &rx_ring[rx_idx];
+    uint32 rdes0 = desc->status;
+    int len = (int)((rdes0 >> RDES0_FL_SHIFT) & RDES0_FL_MASK);
+    char *old_buf = rx_bufs[rx_idx];
+
+    char *new_buf = kalloc();
+    if (new_buf == 0) {
+      // Out of memory: drop this frame and re-arm the existing buffer so the
+      // RX ring never stalls or exposes a NULL DMA address to the NIC.
+      desc->buf_addr1 = (uint32)(uint64)old_buf;
+      desc->buf_addr2 = 0;
+      desc->control = (uint32)(RX_BUF_SIZE & RDES1_RBS1_MASK) |
+                      ((rx_idx == RX_RING_SIZE - 1) ? RDES1_RER : 0);
+      __sync_synchronize();
+      desc->status = RDES0_OWN;
+      rx_idx = (rx_idx + 1) % RX_RING_SIZE;
+      continue;
+    }
+
+    // Install fresh buffer and return descriptor ownership to the NIC.
+    rx_bufs[rx_idx] = new_buf;
+    desc->buf_addr1 = (uint32)(uint64)new_buf;
+    desc->buf_addr2 = 0;
+    desc->control = (uint32)(RX_BUF_SIZE & RDES1_RBS1_MASK) |
+                    ((rx_idx == RX_RING_SIZE - 1) ? RDES1_RER : 0);
+    __sync_synchronize();
+    desc->status = RDES0_OWN;
+
+    rx_idx = (rx_idx + 1) % RX_RING_SIZE;
+
+    // Release rx_lock before handing the frame to the network stack.
+    release(&rx_lock);
+
+    // QEMU's tulip_receive() includes the 4-byte Ethernet CRC/FCS in RDES0 FL;
+    // strip it before passing the frame to net_rx(), or drop runt frames.
+    if (len > ETH_FCS_LEN) {
+      net_rx(old_buf, len - ETH_FCS_LEN);
+    } else {
+      kfree(old_buf);
+    }
+
+    acquire(&rx_lock);
+  }
+  release(&rx_lock);
+
+  // Wake the receiver in case it ran out of descriptors (Receive Poll Demand).
+  __sync_synchronize();
+  regs[CSR_IDX(CSR2)] = 1;
 }
