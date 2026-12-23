@@ -20,6 +20,31 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+#define NPORT 16
+#define MAXQUEUE 16
+
+struct udp_port {
+  int used;
+  uint16 port;
+  char *buf[MAXQUEUE];
+  int len[MAXQUEUE];
+  int head;
+  int tail;
+  int count;
+};
+
+static struct udp_port udp_ports[NPORT];
+
+static struct udp_port *
+find_port(uint16 port)
+{
+  for(int i = 0; i < NPORT; i++){
+    if(udp_ports[i].used && udp_ports[i].port == port)
+      return &udp_ports[i];
+  }
+  return 0;
+}
+
 void
 netinit(void)
 {
@@ -35,10 +60,34 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  int port;
 
+  argint(0, &port);
+
+  if (port < 0 || port > 65535) {
+    return -1;
+  }
+
+  acquire(&netlock);
+
+  if (find_port((uint16)port) != 0) {
+    release(&netlock);
+    return -1;
+  }
+
+  for(int i = 0; i < NPORT; i++){
+    if(udp_ports[i].used == 0){
+      udp_ports[i].used = 1;
+      udp_ports[i].port = (uint16)port;
+      udp_ports[i].head = 0;
+      udp_ports[i].tail = 0;
+      udp_ports[i].count = 0;
+      release(&netlock);
+      return 0;
+    }
+  }
+
+  release(&netlock);
   return -1;
 }
 
@@ -50,10 +99,37 @@ sys_bind(void)
 uint64
 sys_unbind(void)
 {
-  //
-  // Your code here.
-  //
+  int port;
 
+  argint(0, &port);
+
+  if (port < 0 || port > 65535) {
+    return -1;
+  }
+
+  acquire(&netlock);
+
+  struct udp_port *u = find_port((uint16)port);
+
+  if (u == 0) {
+    release(&netlock);
+    return -1;
+  }
+
+  while(u->count > 0) {
+    kfree(u->buf[u->head]);
+    u->buf[u->head] = 0;
+    u->len[u->head] = 0;
+    u->head = (u->head + 1) % MAXQUEUE;
+    u->count--;
+  }
+
+  u->head = 0;
+  u->tail = 0;
+  u->used = 0;
+  u->port = 0;
+
+  release(&netlock);
   return 0;
 }
 
