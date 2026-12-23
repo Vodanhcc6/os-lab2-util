@@ -267,9 +267,47 @@ ip_rx(char *buf, int len)
 
   printk("."); // help Tulip receive debugging; delete if you want to.
 
-  //
-  // Your code here.
-  //
+  if(len < sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp)){
+    kfree(buf);
+    return;
+  }
+
+  struct eth *eth = (struct eth *) buf;
+  struct ip *ip = (struct ip *) (eth + 1);
+
+  if(ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+
+  struct udp *udp = (struct udp *) (ip + 1);
+
+  uint16 dport = ntohs(udp->dport);
+  uint16 ulen = ntohs(udp->ulen);
+
+  if(ulen < sizeof(struct udp) ||
+     sizeof(struct eth) + sizeof(struct ip) + ulen > len){
+    kfree(buf);
+    return;
+  }
+
+  acquire(&netlock);
+
+  struct udp_port *u = find_port(dport);
+  if(u == 0 || u->count >= MAXQUEUE){
+    release(&netlock);
+    kfree(buf);
+    return;
+  }
+
+  u->buf[u->tail] = buf;
+  u->len[u->tail] = len;
+  u->tail = (u->tail + 1) % MAXQUEUE;
+  u->count++;
+
+  wakeup(u);
+
+  release(&netlock);
   
 }
 
