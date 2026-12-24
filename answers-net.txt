@@ -1,4 +1,108 @@
+Question 1
+------------------------------------------------
+
+Why tulip_xmit() cannot kfree(buf) immediately:
+Calling tulip_xmit(buf, len) only enqueues the packet on the DEC 21143 transmit
+descriptor ring and notifies the NIC via CSR1 (Transmit Poll Demand). On real
+hardware (and conceptually in DMA-driven NICs), the transmit DMA engine reads
+the Ethernet frame bytes from the physical address stored in TDES2 (buf_addr1)
+asynchronously, potentially well after tulip_xmit() has already returned. If
+tulip_xmit() called kfree(buf) immediately before returning, kalloc() could
+hand that physical page to another kernel subsystem or user process and
+overwrite it while the NIC is still transmitting it. That would cause corrupted
+packets on the wire, a classic DMA use-after-free bug, or even leak unrelated
+kernel/user memory onto the network.
+
+Why tulip_xmit() must be non-blocking and how ring ownership works:
+tulip_xmit() can be called from interrupt context (for example,
+tulip_intr() -> net_rx() -> arp_rx() -> tulip_xmit()), where sleeping is illegal
+and would deadlock or panic xv6. Therefore tulip_xmit() protects tx_ring,
+tx_bufs, and tx_idx with tx_lock and checks (tx_ring[tx_idx].status & TDES0_OWN).
+If OWN is still 1, the NIC still owns that slot (the ring is full), so
+tulip_xmit() immediately releases tx_lock and returns -1 without blocking.
+(Because the starter callers in kernel/net.c ignore the return value and rely on
+the driver to own the buffer, our implementation frees buf after releasing
+tx_lock on error/full-ring drop so no pages are leaked.)
+
+To avoid a race between the CPU and the NIC's DMA engine, tulip_xmit() fills
+buf_addr1, buf_addr2 (0), and control (length | TDES1_FS | TDES1_LS | TDES1_IC,
+preserving TDES1_TER on the last slot tx_ring[TX_RING_SIZE - 1]) while the CPU
+still owns the descriptor (OWN == 0). It then executes __sync_synchronize() as
+a memory barrier so that the packet payload (written by the caller) and all
+descriptor fields are visible in RAM before setting TDES0_OWN = 1 LAST. Another
+__sync_synchronize() precedes the write to CSR1 so ownership transfer is
+published before ringing the Transmit Poll Demand doorbell.
+
+How completed TX buffers are reclaimed safely without leaking:
+A TX buffer is safe to kfree() only after the NIC clears TDES0_OWN back to 0,
+signaling that DMA transmission is complete. Our driver uses two complementary
+reclamation paths under tx_lock (with actual kfree() calls done outside the lock
+to avoid nesting kmem.lock inside tx_lock):
+  1. In tulip_xmit(): when reusing tx_ring[tx_idx] after confirming OWN == 0,
+     any previously attached pointer tx_bufs[tx_idx] is detached and freed.
+  2. In tulip_intr(): because each TX descriptor sets TDES1_IC (Interrupt on
+     Completion) and CSR7 enables CSR7_TIE under CSR7_NIE, tulip_reclaim_tx()
+     scans tx_ring[] for completed slots (tx_bufs[i] != 0 and OWN == 0) and
+     frees them promptly.
+Combining both guarantees no premature frees and ensures even the final
+transmitted packets are freed immediately rather than remaining pinned until
+the TX ring wraps around (important for nettest's free page check).
+
+
+Question 2
+-----------------------------------------------------------
+
+Interrupt path from NIC to driver:
+When a frame arrives, the Tulip NIC DMA-writes the frame into the buffer pointed
+to by rx_ring[rx_idx].buf_addr1, records status and frame length (including the
+4-byte Ethernet CRC/FCS in QEMU's hw/net/tulip.c) in RDES0 (bits 29:16), clears
+RDES0_OWN to 0, sets CSR5_RI (and CSR5_NIS when CSR7_RIE | CSR7_NIE are enabled),
+and asserts PCIe IRQ 33 (TULIP_IRQ in kernel/memlayout.h). The PLIC (configured
+in kernel/plic.c for IRQs 32-35) delivers a supervisor external interrupt to a
+hart. kerneltrap() or usertrap() calls devintr() in kernel/trap.c, which claims
+IRQ 33 via plic_claim(), invokes tulip_intr(), and finishes with
+plic_complete(33).
+
+Why CSR5 is acknowledged (W1C) before draining the rings:
+CSR5 is a write-1-to-clear (W1C) status register. At the start of tulip_intr(),
+we read uint32 status = regs[CSR_IDX(CSR5)] and immediately write
+regs[CSR_IDX(CSR5)] = status back to acknowledge the active interrupt bits
+BEFORE processing the TX and RX rings. Clearing CSR5 at the end of tulip_intr()
+would introduce a lost-interrupt race: if a new packet arrived between the loop
+seeing OWN == 1 and the final CSR5 write, writing back the stale status mask
+could clear the new interrupt flag without processing that packet.
+
+Why tulip_intr() must NOT hold a lock across net_rx() (deadlock hazard):
+For incoming ARP requests, tulip_intr() calls net_rx(buf, len), which calls
+arp_rx(buf), which allocates an ARP reply and calls tulip_xmit() directly on the
+same CPU from inside the interrupt handler. tulip_xmit() acquires tx_lock. If
+tulip_intr() held tx_lock (or a single shared tulip lock) across the call to
+net_rx(), the CPU would try to re-acquire a non-recursive spinlock it already
+holds and immediately deadlock. To prevent this, kernel/tulip.c uses separate
+tx_lock and rx_lock spinlocks: tulip_reclaim_tx() releases tx_lock before
+entering the RX loop, and the RX loop releases rx_lock after refilling and
+re-arming the descriptor and advancing rx_idx, BEFORE calling net_rx(). Neither
+lock is held when entering net_rx().
+
+Descriptor refill, wrap-around, CRC stripping, and CSR2:
+The RX ring holds only RX_RING_SIZE (16) descriptors. If tulip_intr() processed
+a received frame without allocating a replacement buffer (kalloc()), updating
+RDES2 (buf_addr1), resetting RDES1 (RX_BUF_SIZE = 1020, preserving RDES1_RER on
+the last slot), issuing __sync_synchronize(), and setting RDES0_OWN = 1, the NIC
+would quickly exhaust usable descriptors, raise CSR5_RU (Receive Buffer
+Unavailable), suspend reception, and drop all subsequent packets. If kalloc()
+fails under memory pressure, our handler drops the frame and re-arms the old
+buffer so the ring never contains a NULL DMA pointer or stalls. Because QEMU's
+tulip_receive() adds 4 FCS/CRC bytes to RDES0 FL, we strip ETH_FCS_LEN (4) when
+len > ETH_FCS_LEN before calling net_rx(old_buf, len - ETH_FCS_LEN) (and free
+runt frames with len <= ETH_FCS_LEN). After draining all CPU-owned descriptors
+with wrap-around (rx_idx = (rx_idx + 1) % RX_RING_SIZE), tulip_intr() writes 1
+to CSR2 (Receive Poll Demand) so the NIC wakes up and resumes receiving if it
+had suspended on a full ring.
+
+
 Question 3:
 - Each port queue is limited to 16 packets to bound kernel memory usage. In xv6, every received packet occupies a 4 KB page allocated by kalloc(). Without a per-port limit, a slow process that does not call recv() fast enough—or a flood of packets targeting that port—would cause packets to accumulate indefinitely until kalloc() runs out of free physical memory. Once kernel memory is exhausted, other allocations across the entire OS fail, causing processes to fail or the kernel to panic/hang.
 
 - A full queue on one port must not affect other ports to ensure isolation and fairness between processes. Because each port maintains its own independent queue, packets dropped for a full port are simply discarded with kfree() while other ports continue receiving and queuing packets normally. If ports shared a single queue or stopped packet reception globally when one port filled up, a single misbehaving, slow, or flooded application could block and cause packet loss for unrelated applications (such as DNS or other UDP services).
+
