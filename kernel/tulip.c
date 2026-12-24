@@ -257,7 +257,7 @@ tulip_intr(void)
   // Read and acknowledge all currently set status bits FIRST (write-1-to-clear)
   // so that new interrupts raised while we drain the rings are not lost.
   uint32 status = regs[CSR_IDX(CSR5)];
-  regs[CSR_IDX(CSR5)] = status;
+  regs[CSR_IDX(CSR5)] = status | CSR5_RI | CSR5_TI;
 
   // Reclaim any completed TX descriptors (handles final packets cleanly).
   tulip_reclaim_tx();
