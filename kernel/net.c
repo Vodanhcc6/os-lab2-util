@@ -129,6 +129,7 @@ sys_unbind(void)
   u->used = 0;
   u->port = 0;
 
+  wakeup(u);
   release(&netlock);
   return 0;
 }
@@ -151,10 +152,88 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  struct proc *p = myproc();
+  int dport;
+  uint64 src_addr;
+  uint64 sport_addr;
+  uint64 buf_addr;
+  int maxlen;
+
+  argint(0, &dport);
+  argaddr(1, &src_addr);
+  argaddr(2, &sport_addr);
+  argaddr(3, &buf_addr);
+  argint(4, &maxlen);
+
+  if(dport < 0 || dport > 65535 || maxlen < 0)
+    return -1;
+
+  acquire(&netlock);
+
+  struct udp_port *u = find_port((uint16)dport);
+  if(u == 0){
+    release(&netlock);
+    return -1;
+  }
+
+  while(u->count == 0){
+    sleep_prepare(u);
+    release(&netlock);
+    sleep();
+    acquire(&netlock);
+
+    u = find_port((uint16)dport);
+    if(u == 0){
+      release(&netlock);
+      return -1;
+    }
+  }
+
+  char *pkt = u->buf[u->head];
+  int pktlen = u->len[u->head];
+  u->buf[u->head] = 0;
+  u->len[u->head] = 0;
+  u->head = (u->head + 1) % MAXQUEUE;
+  u->count--;
+
+  release(&netlock);
+
+  if(pktlen < sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp)){
+    kfree(pkt);
+    return -1;
+  }
+
+  struct eth *eth = (struct eth *) pkt;
+  struct ip *ip = (struct ip *) (eth + 1);
+  struct udp *udp = (struct udp *) (ip + 1);
+
+  uint32 src_ip = ntohl(ip->ip_src);
+  uint16 sport  = ntohs(udp->sport);
+  int ulen      = ntohs(udp->ulen);
+  int paylen    = ulen - (int)sizeof(struct udp);
+
+  if(paylen < 0 ||
+     sizeof(struct eth) + sizeof(struct ip) + ulen > pktlen){
+    kfree(pkt);
+    return -1;
+  }
+
+  int copylen = paylen;
+  if(copylen > maxlen)
+    copylen = maxlen;
+
+  char *payload = (char *)(udp + 1);
+
+  int ok = 0;
+  if(copyout(p->pagetable, p->sz, src_addr, (char *)&src_ip, sizeof(src_ip)) < 0 ||
+     copyout(p->pagetable, p->sz, sport_addr, (char *)&sport, sizeof(sport)) < 0 ||
+     copyout(p->pagetable, p->sz, buf_addr, payload, copylen) < 0){
+    ok = -1;
+  }
+
+  kfree(pkt);
+
+  return ok < 0 ? -1 : copylen;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
