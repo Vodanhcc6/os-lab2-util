@@ -66,11 +66,12 @@ plic_complete(33).
 Why CSR5 is acknowledged (W1C) before draining the rings:
 CSR5 is a write-1-to-clear (W1C) status register. At the start of tulip_intr(),
 we read uint32 status = regs[CSR_IDX(CSR5)] and immediately write
-regs[CSR_IDX(CSR5)] = status back to acknowledge the active interrupt bits
-BEFORE processing the TX and RX rings. Clearing CSR5 at the end of tulip_intr()
-would introduce a lost-interrupt race: if a new packet arrived between the loop
-seeing OWN == 1 and the final CSR5 write, writing back the stale status mask
-could clear the new interrupt flag without processing that packet.
+regs[CSR_IDX(CSR5)] = status | CSR5_RI | CSR5_TI;
+If a packet arrives after we read a TX interrupt but before we write CSR5,
+the saved status may have RI = 0. Writing that value alone would leave RI
+set and the interrupt line asserted. We acknowledge both RI and TI first,
+then check both rings for completed descriptors. A packet arriving after
+the acknowledgement can set RI again while we process the rings.
 
 Why tulip_intr() must NOT hold a lock across net_rx() (deadlock hazard):
 For incoming ARP requests, tulip_intr() calls net_rx(buf, len), which calls
